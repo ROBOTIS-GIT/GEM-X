@@ -748,6 +748,13 @@ def _parse_args():
     )
     parser.add_argument("--retarget", action="store_true")
     parser.add_argument(
+        "--robot",
+        type=str,
+        default="unitree_g1",
+        choices=["unitree_g1", "ai_sapiens_k1"],
+        help="Retarget target robot when --retarget is set",
+    )
+    parser.add_argument(
         "--no-imgfeat",
         action="store_true",
         help="Skip SAM3DB and disable image feature conditioning (2D kp only)",
@@ -784,6 +791,14 @@ def _build_cfg(args):
 
     with initialize_config_dir(version_base="1.3", config_dir=cfg_dir):
         cfg = compose(config_name="demo_soma", overrides=overrides)
+
+    # Robot-specific retarget output names (CLI aliases are the filename tags)
+    cfg.paths.retarget_csv = str(
+        Path(cfg.output_dir) / f"{cfg.video_name}_retarget_{args.robot}.csv"
+    )
+    cfg.paths.retarget_video = str(
+        Path(cfg.output_dir) / f"{cfg.video_name}_4_{args.robot}_retarget.mp4"
+    )
 
     Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
     Path(cfg.preprocess_dir).mkdir(parents=True, exist_ok=True)
@@ -1283,7 +1298,7 @@ def main():
     # Retarget + merge videos
     if args.retarget:
         from gem.utils.kp2d_utils import render_2d_keypoints
-        from scripts.demo.retarget_utils import render_g1_robot, run_retarget
+        from scripts.demo.retarget_utils import render_retarget_robot, run_retarget
 
         t0 = time.time()
         kp2d_video = str(Path(cfg.output_dir) / "0_kp2d77_overlay.mp4")
@@ -1295,9 +1310,11 @@ def main():
             fps=fps,
         )
         pred = torch.load(cfg.paths.hpe_results)
-        csv_buffer = run_retarget(pred["body_params_global"], fps, cfg.paths.retarget_csv)
-        render_g1_robot(cfg, csv_buffer, fps=fps)
-        _timings["Retargeting (G1)"] = time.time() - t0
+        csv_buffer = run_retarget(
+            pred["body_params_global"], fps, cfg.paths.retarget_csv, robot=args.robot
+        )
+        render_retarget_robot(cfg, csv_buffer, fps=fps, robot=args.robot)
+        _timings[f"Retargeting ({args.robot})"] = time.time() - t0
         merge_videos_grid_2x2(
             [kp2d_video, cfg.paths.incam_video, cfg.paths.global_video, cfg.paths.retarget_video],
             cfg.paths.incam_global_horiz_video,

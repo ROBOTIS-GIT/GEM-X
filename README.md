@@ -31,7 +31,7 @@
 ## 📰 News
 
 - **[2025-06]** 📢 Added ONNX/TensorRT accelerated demo (`demo_soma_onnx.py`) — see [Demo docs](docs/DEMO.md#accelerated-pipeline-demo_soma_onnxpy)
-- **[2025-06]** 📢 Added humanoid robot retargeting to Unitree G1 (`--retarget`)
+- **[2025-06]** 📢 Added humanoid robot retargeting (`--retarget`) for `unitree_g1` and `ai_sapiens_k1`
 - **[2025-05]** 📢 The **GEM** codebase is released!
 
 ## 🔎 Overview
@@ -44,7 +44,7 @@ GEM is a video-based 3D human pose estimation model developed by NVIDIA. It reco
 - **Bundled 2D keypoint detector** — 2D pose estimator trained for SOMA 77-joint skeleton
 - **Camera-space motion recovery** — camera-space human motion estimation from dynamic monocular video
 - **World-space motion recovery** — world-space human motion estimation from dynamic monocular video
-- **Humanoid robot retargeting** — retarget recovered motion to Unitree G1 robot via [SOMA Retargeter](https://github.com/NVIDIA/soma-retargeter)
+- **Humanoid robot retargeting** — retarget recovered motion to `unitree_g1` or `ai_sapiens_k1` via [ROBOTIS SOMA Retargeter](https://github.com/ROBOTIS-GIT/soma-retargeter)
 - **Apache 2.0 licensed** — commercially usable, trained on NVIDIA-owned data only
 
 ## Research Version: Multi-Modal Conditioning
@@ -59,16 +59,17 @@ git clone --recursive https://github.com/NVlabs/GEM-X.git && cd GEM-X
 
 # 2. Setup environment
 pip install uv && uv venv .venv --python 3.12 && source .venv/bin/activate
-uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu129
 uv pip install -e third_party/soma && cd third_party/soma && git lfs pull && cd ../..
 bash scripts/install_env.sh
 
 # 3. Run demo
 python scripts/demo/demo_soma.py --video path/to/video.mp4 --ckpt inputs/pretrained/gem_soma.ckpt
 
-# 4. (Optional) Retarget to G1 robot
+# 4. (Optional) Retarget to Unitree G1 or AI Sapiens K1
 uv pip install -e third_party/soma-retargeter
-python scripts/demo/demo_soma.py --video path/to/video.mp4 --retarget
+python scripts/demo/demo_soma.py --video path/to/video.mp4 --retarget --robot unitree_g1
+python scripts/demo/demo_soma.py --video path/to/video.mp4 --retarget --robot ai_sapiens_k1
 ```
 
 See [docs/INSTALL.md](docs/INSTALL.md) for detailed installation instructions.

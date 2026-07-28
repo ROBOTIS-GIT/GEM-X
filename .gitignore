@@ -16,3 +16,6 @@ wandb/
 scripts/train_slurm.py
 scripts/slurm_init.local.sh
 examples/
+
+# Local demo pipeline outputs
+outputs_test/

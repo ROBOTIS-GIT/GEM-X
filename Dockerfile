@@ -7,9 +7,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # System dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.10 \
-    python3.10-venv \
-    python3.10-dev \
+    python3 \
+    python3-venv \
+    python3-dev \
     python3-pip \
     git \
     git-lfs \
@@ -31,12 +31,12 @@ RUN pip install uv
 WORKDIR /workspace/gem
 COPY . /workspace/gem
 
-# Create virtual environment
-RUN uv venv .venv --python 3.10
+# Create virtual environment (3.12+ required by ROBOTIS soma-retargeter)
+RUN uv venv .venv --python 3.12
 
-# Install PyTorch
+# Install PyTorch (cu129 includes Blackwell sm_120 kernels needed by RTX 50-series)
 RUN . .venv/bin/activate && \
-    uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+    uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cu129
 
 # Install SOMA body model
 RUN . .venv/bin/activate && \
@@ -48,6 +48,15 @@ RUN cd third_party/soma && git lfs pull && cd ../..
 # Install GEM and dependencies
 RUN . .venv/bin/activate && \
     bash scripts/install_env.sh
+
+# YOLOX detector runtime (demo_soma.py). Prefer CUDA12-compatible CPU ORT
+# when the image CUDA toolkit does not match latest onnxruntime-gpu.
+RUN . .venv/bin/activate && \
+    uv pip install "onnxruntime==1.20.1"
+
+# ROBOTIS soma-retargeter: unitree_g1 + ai_sapiens_k1
+RUN . .venv/bin/activate && \
+    uv pip install -e third_party/soma-retargeter
 
 # Headless rendering environment
 ENV PYOPENGL_PLATFORM=egl

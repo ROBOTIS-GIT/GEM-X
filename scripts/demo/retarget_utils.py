@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Utilities for retargeting GEM SOMA motions to the Unitree G1 robot."""
+"""Utilities for retargeting GEM SOMA motions to Unitree G1 or AI Sapiens K1."""
 
+import os
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -23,11 +24,48 @@ if str(SOMA_RETARGETER_ROOT) not in sys.path:
 from soma_retargeter.animation.animation_buffer import AnimationBuffer
 from soma_retargeter.animation.skeleton import Skeleton
 from soma_retargeter.assets.bvh import BVHImporter
-from soma_retargeter.assets.csv import save_csv
+from soma_retargeter.assets.csv import get_csv_config_for_target, save_csv
 from soma_retargeter.pipelines.newton_pipeline import NewtonPipeline
 from soma_retargeter.robotics.csv_animation_buffer import CSVAnimationBuffer
 from soma_retargeter.utils import io_utils as retargeter_io
 from soma_retargeter.utils.space_conversion_utils import FacingDirectionType, SpaceConverter
+
+# Supported robot aliases -> soma-retargeter TargetType strings.
+# Internal names (unitree_g1 / ai_sapiens) are accepted as passthrough so
+# helpers can be called with either CLI or already-normalized values.
+ROBOT_ALIASES = {
+    "unitree_g1": "unitree_g1",
+    "ai_sapiens_k1": "ai_sapiens",
+    "ai_sapiens": "ai_sapiens",
+}
+
+ROBOT_OUTPUT_TAG = {
+    "unitree_g1": "unitree_g1",
+    "ai_sapiens": "ai_sapiens_k1",
+}
+
+CLI_ROBOT_CHOICES = ("unitree_g1", "ai_sapiens_k1")
+
+
+def normalize_robot_type(robot: str) -> str:
+    """Map CLI/internal robot names to soma-retargeter target strings."""
+    key = str(robot).strip().lower().replace("-", "_")
+    if key not in ROBOT_ALIASES:
+        allowed = ", ".join(CLI_ROBOT_CHOICES)
+        raise ValueError(f"Unknown robot [{robot}]. Allowed: {allowed}")
+    return ROBOT_ALIASES[key]
+
+
+def robot_output_tag(robot: str) -> str:
+    """Tag used in output filenames (unitree_g1 / ai_sapiens_k1)."""
+    key = str(robot).strip().lower().replace("-", "_")
+    if key in ROBOT_OUTPUT_TAG:
+        return ROBOT_OUTPUT_TAG[key]
+    robot_type = normalize_robot_type(robot)
+    if robot_type not in ROBOT_OUTPUT_TAG:
+        allowed = ", ".join(CLI_ROBOT_CHOICES)
+        raise ValueError(f"Unknown robot [{robot}]. Allowed: {allowed}")
+    return ROBOT_OUTPUT_TAG[robot_type]
 
 # ---------------------------------------------------------------------------
 # Step 1a: Load the reference SOMA skeleton from the BVH file
@@ -321,17 +359,23 @@ def run_retarget(
     body_params_global: dict,
     fps: float,
     output_csv_path: str,
+    robot: str = "unitree_g1",
 ) -> CSVAnimationBuffer:
-    """Retarget GEM SOMA body params to the Unitree G1 robot.
+    """Retarget GEM SOMA body params to Unitree G1 or AI Sapiens K1.
 
     Args:
         body_params_global: dict with ``global_orient``, ``body_pose``, ``transl``.
         fps: source video fps.
-        output_csv_path: where to write the CSV with G1 joint angles.
+        output_csv_path: where to write the CSV with robot joint angles.
+        robot: ``unitree_g1`` or ``ai_sapiens_k1``.
 
     Returns:
-        ``CSVAnimationBuffer`` for the G1 robot.
+        ``CSVAnimationBuffer`` for the selected robot.
     """
+    robot_type = normalize_robot_type(robot)
+    tag = robot_output_tag(robot_type)
+    csv_config = get_csv_config_for_target(robot_type)
+
     identity_coeffs = body_params_global["identity_coeffs"]
     scale_params = body_params_global["scale_params"]
     skeleton = build_soma_skeleton_from_model(identity_coeffs, scale_params)
@@ -341,16 +385,27 @@ def run_retarget(
     space_converter = SpaceConverter(FacingDirectionType.MUJOCO)
     offset = space_converter.transform(wp.transform_identity())
 
-    pipeline = NewtonPipeline(skeleton, "soma", "unitree_g1")
+    pipeline = NewtonPipeline(skeleton, "soma", robot_type)
     pipeline.add_input_motions([anim_buffer], [offset], scale_animation=True)
     csv_buffers = pipeline.execute()
 
     Path(output_csv_path).parent.mkdir(parents=True, exist_ok=True)
-    save_csv(output_csv_path, csv_buffers[0])
-    print(f"[INFO] Saved G1 retarget CSV to {output_csv_path}")
+    save_csv(output_csv_path, csv_buffers[0], csv_config=csv_config)
+    print(f"[INFO] Saved {tag} retarget CSV to {output_csv_path}")
 
-    # Also run BVH-based retarget for comparison (exports BVH as a side effect)
-    run_retarget_from_bvh(body_params_global, fps, output_csv_path, skeleton=skeleton)
+    # Export SOMA BVH for inspection. Skip the second Newton pass by default —
+    # re-retargeting from BVH doubles VRAM use and OOMs on 8GB GPUs.
+    bvh_path = str(Path(output_csv_path).with_suffix(".bvh"))
+    export_soma_bvh(body_params_global, skeleton, fps, bvh_path)
+    print(f"[INFO] Exported SOMA BVH to {bvh_path}")
+    if os.environ.get("GEM_X_RETARGET_FROM_BVH", "").strip() in {"1", "true", "True"}:
+        run_retarget_from_bvh(
+            body_params_global,
+            fps,
+            output_csv_path,
+            skeleton=skeleton,
+            robot=robot_type,
+        )
 
     return csv_buffers[0]
 
@@ -360,9 +415,14 @@ def run_retarget_from_bvh(
     fps: float,
     output_csv_path: str,
     skeleton: Skeleton = None,
+    robot: str = "unitree_g1",
 ) -> CSVAnimationBuffer:
-    """Retarget via BVH round-trip: export SOMA BVH, load it, retarget to G1."""
+    """Retarget via BVH round-trip: export SOMA BVH, load it, retarget to robot."""
     from soma_retargeter.assets.bvh import load_bvh
+
+    robot_type = normalize_robot_type(robot)
+    tag = robot_output_tag(robot_type)
+    csv_config = get_csv_config_for_target(robot_type)
 
     if skeleton is None:
         identity_coeffs = body_params_global["identity_coeffs"]
@@ -376,24 +436,24 @@ def run_retarget_from_bvh(
     # 2. Load BVH back using retargeter's BVH importer
     bvh_skeleton, anim_buffer = load_bvh(bvh_path)
 
-    # 3. Retarget to G1
+    # 3. Retarget to selected robot
     space_converter = SpaceConverter(FacingDirectionType.MUJOCO)
     offset = space_converter.transform(wp.transform_identity())
 
-    pipeline = NewtonPipeline(bvh_skeleton, "soma", "unitree_g1")
+    pipeline = NewtonPipeline(bvh_skeleton, "soma", robot_type)
     pipeline.add_input_motions([anim_buffer], [offset], scale_animation=True)
     csv_buffers = pipeline.execute()
 
     csv_path_bvh = str(Path(output_csv_path).with_stem(Path(output_csv_path).stem + "_from_bvh"))
     Path(csv_path_bvh).parent.mkdir(parents=True, exist_ok=True)
-    save_csv(csv_path_bvh, csv_buffers[0])
-    print(f"[INFO] Saved G1 retarget CSV (BVH path) to {csv_path_bvh}")
+    save_csv(csv_path_bvh, csv_buffers[0], csv_config=csv_config)
+    print(f"[INFO] Saved {tag} retarget CSV (BVH path) to {csv_path_bvh}")
 
     return csv_buffers[0]
 
 
 # ---------------------------------------------------------------------------
-# Step 2: G1 Robot mesh rendering
+# Step 2: Robot mesh rendering (G1 / K1)
 # ---------------------------------------------------------------------------
 
 
@@ -410,9 +470,14 @@ def _parse_mjcf_meshes(mjcf_path: Path):
     mesh_map = {}
     for mesh_elem in root.iter("mesh"):
         name = mesh_elem.get("name")
-        fname = mesh_elem.get("file")
+        fname = mesh_elem.get("file") or mesh_elem.get("filename")
         if name and fname:
             mesh_map[name] = fname
+
+    compiler = root.find("compiler")
+    meshdir = Path(compiler.get("meshdir")) if compiler is not None and compiler.get("meshdir") else Path(".")
+    if not meshdir.is_absolute():
+        meshdir = (mjcf_path.parent / meshdir).resolve()
 
     results = []
     for body in root.iter("body"):
@@ -420,8 +485,10 @@ def _parse_mjcf_meshes(mjcf_path: Path):
         if body_name is None:
             continue
         for geom in body.findall("geom"):
-            if geom.get("type") != "mesh":
-                continue
+            if geom.get("type") not in (None, "mesh") and geom.get("type") != "mesh":
+                # skip non-mesh; some MJCFs omit type and rely on mesh= attr
+                if geom.get("mesh") is None:
+                    continue
             mesh_ref = geom.get("mesh")
             if mesh_ref not in mesh_map:
                 continue
@@ -436,37 +503,60 @@ def _parse_mjcf_meshes(mjcf_path: Path):
             rgba_str = geom.get("rgba", "0.7 0.7 0.7 1.0")
             rgba = np.array([float(x) for x in rgba_str.split()], dtype=np.float32)
 
-            results.append((body_name, mesh_map[mesh_ref], pos, quat, rgba))
+            results.append((body_name, mesh_map[mesh_ref], pos, quat, rgba, meshdir))
     return results
 
 
-def _load_g1_meshes():
-    """Load G1 robot mesh geometry from MJCF + STL files.
+def _resolve_robot_mjcf(robot_type: str) -> Path:
+    """Return the MJCF path used for FK/rendering of the selected robot."""
+    robot_type = normalize_robot_type(robot_type)
+    if robot_type == "unitree_g1":
+        import newton
+
+        return newton.utils.download_asset("unitree_g1") / "mjcf" / "g1_29dof_rev_1_0.xml"
+
+    from soma_retargeter.assets.ai_sapiens import resolve_ai_sapiens_mjcf_path
+
+    return Path(resolve_ai_sapiens_mjcf_path())
+
+
+def _load_robot_meshes(robot: str = "unitree_g1"):
+    """Load robot mesh geometry from MJCF + STL files.
 
     Returns:
         body_geoms: list of (body_name, o3d_mesh, local_4x4, rgba) tuples.
         mjcf_path: Path to the MJCF file.
     """
-    import newton
     import open3d as o3d
     import trimesh
 
-    asset_path = newton.utils.download_asset("unitree_g1")
-    mjcf_path = asset_path / "mjcf" / "g1_29dof_rev_1_0.xml"
-    meshes_dir = asset_path / "meshes"
-
+    robot_type = normalize_robot_type(robot)
+    mjcf_path = _resolve_robot_mjcf(robot_type)
     geom_infos = _parse_mjcf_meshes(mjcf_path)
+
+    # G1 Newton assets keep meshes next to mjcf under ../meshes
+    default_meshes_dir = mjcf_path.parent.parent / "meshes"
 
     body_geoms = []
     seen = set()
-    for body_name, mesh_file, pos, quat_wxyz, rgba in geom_infos:
+    for body_name, mesh_file, pos, quat_wxyz, rgba, meshdir in geom_infos:
         # Deduplicate: keep only one geom per (body_name, mesh_file) pair
         key = (body_name, mesh_file)
         if key in seen:
             continue
         seen.add(key)
 
-        stl_path = meshes_dir / mesh_file
+        mesh_path = Path(mesh_file)
+        if not mesh_path.is_absolute():
+            candidates = [
+                meshdir / mesh_path,
+                default_meshes_dir / mesh_path.name,
+                mjcf_path.parent / mesh_path,
+            ]
+            stl_path = next((p for p in candidates if p.exists()), candidates[0])
+        else:
+            stl_path = mesh_path
+
         if not stl_path.exists():
             continue
 
@@ -491,13 +581,19 @@ def _load_g1_meshes():
     return body_geoms, mjcf_path
 
 
-def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
-    """Render the G1 robot motion to video using Open3D OffscreenRenderer.
+def _load_g1_meshes():
+    """Backward-compatible G1 mesh loader."""
+    return _load_robot_meshes("unitree_g1")
+
+
+def render_retarget_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30, robot: str = "unitree_g1"):
+    """Render retargeted robot motion to video using Open3D OffscreenRenderer.
 
     Args:
         cfg: Hydra config with ``paths.retarget_video``, ``video_path``.
-        csv_buffer: Retargeted G1 motion.
+        csv_buffer: Retargeted robot motion.
         fps: output video fps.
+        robot: ``unitree_g1`` or ``ai_sapiens_k1``.
     """
     import newton
     import open3d as o3d
@@ -507,8 +603,11 @@ def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
     from gem.utils.vis.o3d_render import Settings, get_ground
     from gem.utils.vis.renderer import get_global_cameras_static_v2, get_ground_params_from_points
 
-    # --- Load G1 meshes ---
-    body_geoms, mjcf_path = _load_g1_meshes()
+    robot_type = normalize_robot_type(robot)
+    tag = robot_output_tag(robot_type)
+
+    # --- Load robot meshes ---
+    body_geoms, mjcf_path = _load_robot_meshes(robot_type)
 
     # --- Build Newton model for FK ---
     builder = newton.ModelBuilder()
@@ -605,7 +704,7 @@ def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
     writer = cv2.VideoWriter(str(output_path), fourcc, float(fps), (int(width), int(height)))
 
     prev_mesh_names = []
-    for t in tqdm(range(num_frames), desc="Render G1"):
+    for t in tqdm(range(num_frames), desc=f"Render {tag.upper()}"):
         # Remove previous frame meshes
         for name in prev_mesh_names:
             renderer.scene.remove_geometry(name)
@@ -647,7 +746,7 @@ def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
             mesh = o3d.geometry.TriangleMesh(base_mesh)
             mesh.transform(final_4x4)
 
-            mesh_name = f"g1_{t}_{gi}"
+            mesh_name = f"{tag}_{t}_{gi}"
             renderer.scene.add_geometry(mesh_name, mesh, lit_mat)
             prev_mesh_names.append(mesh_name)
 
@@ -655,4 +754,14 @@ def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
         writer.write(frame[..., ::-1])
 
     writer.release()
-    print(f"[INFO] Saved G1 robot video to {output_path}")
+    print(f"[INFO] Saved {tag.upper()} robot video to {output_path}")
+
+
+def render_g1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
+    """Backward-compatible Unitree G1 renderer."""
+    return render_retarget_robot(cfg, csv_buffer, fps=fps, robot="unitree_g1")
+
+
+def render_k1_robot(cfg, csv_buffer: CSVAnimationBuffer, fps: float = 30):
+    """Render AI Sapiens K1 retargeted motion."""
+    return render_retarget_robot(cfg, csv_buffer, fps=fps, robot="ai_sapiens_k1")

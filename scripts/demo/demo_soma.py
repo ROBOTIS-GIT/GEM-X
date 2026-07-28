@@ -78,7 +78,14 @@ def _parse_args():
     parser.add_argument("--sam3d_mhr_path", type=str, default=None)
     parser.add_argument("--ckpt", type=str, default=None)
     parser.add_argument("--exp", type=str, default="gem_soma_regression")
-    parser.add_argument("--retarget", action="store_true", help="Retarget SOMA motion to G1 robot")
+    parser.add_argument("--retarget", action="store_true", help="Retarget SOMA motion to a humanoid robot")
+    parser.add_argument(
+        "--robot",
+        type=str,
+        default="unitree_g1",
+        choices=["unitree_g1", "ai_sapiens_k1"],
+        help="Retarget target robot when --retarget is set",
+    )
     return parser.parse_args()
 
 
@@ -107,6 +114,14 @@ def _build_cfg(args):
 
     with initialize_config_dir(version_base="1.3", config_dir=str(cfg_dir)):
         cfg = compose(config_name="demo_soma", overrides=overrides)
+
+    # Robot-specific retarget output names (CLI aliases are the filename tags)
+    cfg.paths.retarget_csv = str(
+        Path(cfg.output_dir) / f"{cfg.video_name}_retarget_{args.robot}.csv"
+    )
+    cfg.paths.retarget_video = str(
+        Path(cfg.output_dir) / f"{cfg.video_name}_4_{args.robot}_retarget.mp4"
+    )
 
     Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
     Path(cfg.preprocess_dir).mkdir(parents=True, exist_ok=True)
@@ -445,16 +460,41 @@ def main():
         pred = model.predict(data, static_cam=cfg.static_cam, postproc=True)
         torch.save(detach_to_cpu(pred), cfg.paths.hpe_results)
 
-    render_incam(cfg, fps=fps)
-    render_global_o3d(cfg, fps=fps)
+    if not Path(cfg.paths.incam_video).exists():
+        render_incam(cfg, fps=fps)
+    else:
+        Log.info(f"[Render] Reusing existing {cfg.paths.incam_video}")
+    if not Path(cfg.paths.global_video).exists():
+        render_global_o3d(cfg, fps=fps)
+    else:
+        Log.info(f"[Render] Reusing existing {cfg.paths.global_video}")
 
     if args.retarget:
-        from scripts.demo.retarget_utils import render_g1_robot, run_retarget
+        import gc
 
-        pred = torch.load(cfg.paths.hpe_results)
+        from scripts.demo.retarget_utils import render_retarget_robot, run_retarget
+
+        # Release SOMA/Open3D working sets before Newton IK (peak RAM).
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+
+        pred = torch.load(cfg.paths.hpe_results, map_location="cpu")
         body_params_global = _get_body_params(pred, "body_params_global")
-        csv_buffer = run_retarget(body_params_global, fps, cfg.paths.retarget_csv)
-        render_g1_robot(cfg, csv_buffer, fps=fps)
+        del pred
+        gc.collect()
+        csv_buffer = run_retarget(
+            body_params_global, fps, cfg.paths.retarget_csv, robot=args.robot
+        )
+        # Free retarget solver state before mesh rendering.
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        render_retarget_robot(cfg, csv_buffer, fps=fps, robot=args.robot)
         kp2d_video = str(Path(cfg.output_dir) / "0_kp2d77_overlay.mp4")
         merge_videos_grid_2x2(
             [kp2d_video, cfg.paths.incam_video, cfg.paths.global_video, cfg.paths.retarget_video],
