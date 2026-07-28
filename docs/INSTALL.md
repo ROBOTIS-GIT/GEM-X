@@ -57,16 +57,30 @@ This installs the `gem` package in editable mode along with Detectron2 for human
 
 ## Step 6 — (Optional) Install SOMA Retargeter for humanoid robot retargeting
 
-To enable `--retarget` mode (retarget recovered motion to the Unitree G1 robot):
+To enable `--retarget` mode for `unitree_g1` or `ai_sapiens_k1`:
 
 ```bash
 uv pip install -e third_party/soma-retargeter
 ```
 
-> **Note:** The soma-retargeter submodule requires SSH access. If `third_party/soma-retargeter` is empty, run:
-> ```bash
-> git submodule update --init third_party/soma-retargeter
-> ```
+This GEM-X checkout expects the ROBOTIS fork:
+
+```text
+https://github.com/ROBOTIS-GIT/soma-retargeter
+```
+
+If `third_party/soma-retargeter` is empty, initialize it:
+
+```bash
+git submodule update --init --recursive third_party/soma-retargeter
+```
+
+For AI Sapiens K1, also initialize the nested AI Sapiens assets and generate the retarget MJCF:
+
+```bash
+git -C third_party/soma-retargeter submodule update --init --recursive
+python third_party/soma-retargeter/tools/generate_ai_sapiens_retarget_mjcf.py --check
+```
 
 ## Step 7 — Third-party model assets
 
